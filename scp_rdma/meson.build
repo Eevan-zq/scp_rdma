@@ -1,7 +1,7 @@
-project('scp_rdma', 'c', version: '1.0', default_options: ['c_std=c99'])
+project('scp_rdma', 'cpp', version: '2.0', default_options: ['cpp_std=c++17'])
 
-# 定义公共编译选项
-common_cflags = [
+# 公共编译选项
+common_cppflags = [
   '-Wall',
   '-Wextra',
   '-O2',
@@ -9,25 +9,25 @@ common_cflags = [
   '-D_POSIX_C_SOURCE=200809L'
 ]
 
-# 定义依赖库
+# 依赖库
 rdma_deps = [
   dependency('librdmacm'),
   dependency('libibverbs'),
   dependency('threads')
 ]
 
-# 引用现有RDMA库的源文件（路径相对于当前文件夹）
+# 底层 RDMA 传输库源文件
 lib_dir = '../rdma_trans_src'
 lib_sources = [
-  lib_dir / 'rdma_socket/rdma_trans.c',
-  lib_dir / 'rdma_cdc/rdma_cdc.c'
+  lib_dir / 'rdma_socket/rdma_trans.cpp',
+  lib_dir / 'rdma_cdc/rdma_cdc.cpp'
 ]
 
-# scp_rdma 自己的源文件
+# scp_rdma 主程序源文件
 scp_sources = [
-  'scp_rdma_main.c',
-  'scp_rdma_sender.c',
-  'scp_rdma_receiver.c'
+  'scp_rdma_main.cpp',
+  'scp_rdma_sender.cpp',
+  'scp_rdma_receiver.cpp'
 ]
 
 # 头文件包含路径
@@ -37,9 +37,7 @@ inc_dirs = include_directories('.', lib_dir, lib_dir / 'rdma_socket', lib_dir / 
 executable('scp_rdma',
   sources: scp_sources + lib_sources,
   include_directories: inc_dirs,
-  c_args: common_cflags,
+  cpp_args: common_cppflags,
   dependencies: rdma_deps,
   install: true
 )
-
-
