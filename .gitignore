@@ -1,0 +1,16 @@
+# Build outputs
+build/
+scp_rdma/build/
+*.o
+*.a
+*.so
+compile_commands.json
+
+# Editor swap / temporary files
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Archive artifacts
+*.zip

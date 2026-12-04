@@ -12,7 +12,8 @@ common_cflags = [
 # 定义依赖库
 rdma_deps = [
   dependency('librdmacm'),
-  dependency('libibverbs')
+  dependency('libibverbs'),
+  dependency('threads')
 ]
 
 # 引用现有RDMA库的源文件（路径相对于当前文件夹）

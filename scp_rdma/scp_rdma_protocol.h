@@ -10,28 +10,31 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* 最大文件名长度 */
-#define SCP_MAX_FILENAME_LEN 256
+/* 最大文件名/相对路径长度（避免深层目录递归时路径截断，且小于 4KB 页） */
+#define SCP_MAX_FILENAME_LEN 1024
 
 /* 最大路径长度 */
 #define SCP_MAX_PATH_LEN 4096
 
-/* 单次传输的最大数据块大小 - 增大以提升大文件传输性能 */
-#define SCP_CHUNK_SIZE (16 * 1024 * 1024)
+/* O_DIRECT 自适应阈值：小于该大小的小文件走普通 Page Cache，避免大量小文件刷盘开销 */
+#define SCP_DIRECT_IO_THRESHOLD (64 * 1024)
+
+/* 单次传输的最大数据块大小 - 8MB x 8 slots = 64MB，兼顾低流水线填充延迟与 NVMe 多队列并发 */
+#define SCP_CHUNK_SIZE (8 * 1024 * 1024)
 
 /* O_DIRECT 零拷贝 DMA 支持：slot 内数据区的对齐偏移
- * 文件数据通过 O_DIRECT + pread() 直接 DMA 到 slot_base + SCP_DATA_OFFSET 处，
- * 跳过 Page Cache，消除 CPU 拷贝。header 仍由 CPU 写入 slot_base 起始位置。
- * RDMA 发送时用 2 个 SGE (header + data)，NIC scatter/gather 自动聚合。
+ * 发送端通过 O_DIRECT + pread() 直接 DMA 到 slot_base + SCP_DATA_OFFSET 处，
+ * 并用单 SGE 整块 RDMA Write 到接收端对应 slot，使接收端 slot_base + SCP_DATA_OFFSET
+ * 同样保持 4KB 对齐，从而支持接收端 O_DIRECT 零拷贝直接落盘。
  */
 #define SCP_DATA_OFFSET 4096
 
 /* 合并缓冲区大小：header 区 (SCP_DATA_OFFSET) + 数据块 (SCP_CHUNK_SIZE)
- * 必须为 4096 的倍数，确保双 slot 的数据区都能 4KB 对齐 */
+ * 必须为 4096 的倍数，确保所有 slot 的数据区都能 4KB 对齐 */
 #define SCP_COMBINED_CHUNK_SIZE (SCP_CHUNK_SIZE + SCP_DATA_OFFSET)
 
-/* 多缓冲总大小：4个slot，用于流水线传输 */
-#define SCP_MULTI_BUFFER_SLOTS 4
+/* 多缓冲总大小：8个slot，用于高并发流水线传输（收端4线程并发落盘 + 发端预读/传输重叠） */
+#define SCP_MULTI_BUFFER_SLOTS 8
 #define SCP_MULTI_BUFFER_TOTAL_SIZE                                            \
   (SCP_COMBINED_CHUNK_SIZE * SCP_MULTI_BUFFER_SLOTS)
 #define SCP_DUAL_BUFFER_TOTAL_SIZE SCP_MULTI_BUFFER_TOTAL_SIZE /* 兼容旧名 */

@@ -7,7 +7,7 @@
 #include <infiniband/verbs.h>
 #include <sys/time.h>
 
-#define RDMA_CDC_RECV_SLOTS 8
+#define RDMA_CDC_RECV_SLOTS 16
 
 /* - 建链时交换数据的结构体 - */
 // - 每个sge想要传输的数据 -

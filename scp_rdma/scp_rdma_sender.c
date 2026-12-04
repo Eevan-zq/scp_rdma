@@ -30,17 +30,22 @@ static void handle_ack_recv(scp_rdma_context_t *ctx, uint64_t wr_id) {
   }
 
   if (slot_id >= 0 && slot_id < DUAL_BUFFER_SLOTS) {
+#ifdef SCP_DEBUG
     fprintf(stderr, "[SENDER DEBUG] ACK received slot=%d pending_before=%d\n",
             slot_id, ctx->pending_acks);
+#endif
     if (!ctx->slot_free[slot_id]) {
       ctx->slot_free[slot_id] = true;
       ctx->pending_acks--;
-    } else {
+    }
+#ifdef SCP_DEBUG
+    else {
       fprintf(stderr, "[SENDER DEBUG] ACK slot=%d already free (dup)\n",
               slot_id);
     }
     fprintf(stderr, "[SENDER DEBUG] slot=%d freed pending_after=%d\n", slot_id,
             ctx->pending_acks);
+#endif
   } else {
     fprintf(stderr,
             "[SENDER DEBUG] ACK with invalid slot_id=%d (wr_id=%lu)\n",
@@ -49,10 +54,10 @@ static void handle_ack_recv(scp_rdma_context_t *ctx, uint64_t wr_id) {
 }
 
 static int harvest_completions(scp_rdma_context_t *ctx, bool blocking) {
-  struct ibv_wc wc[16];
-  int timeout_ms = blocking ? 100 : 0; /* 阻塞时最多等�?100ms */
+  struct ibv_wc wc[32];
+  int timeout_ms = blocking ? 100 : 0;
 
-  int ne = rdma_async_wait_completion(&ctx->res, wc, 16, timeout_ms);
+  int ne = rdma_async_wait_completion(&ctx->res, wc, 32, timeout_ms);
   if (ne < 0) {
     fprintf(stderr, "async-pipeline: completion error\n");
     return -1;
@@ -153,6 +158,22 @@ static int wait_for_slot(scp_rdma_context_t *ctx, int slot_id) {
   return 0;
 }
 
+/* 获取任意空闲 slot（避免单个 slot 遭遇 NVMe 长尾延迟时阻塞整条流水线） */
+static int acquire_free_slot(scp_rdma_context_t *ctx) {
+  while (1) {
+    for (int k = 0; k < DUAL_BUFFER_SLOTS; k++) {
+      int candidate = (ctx->current_slot + k) % DUAL_BUFFER_SLOTS;
+      if (ctx->slot_free[candidate]) {
+        ctx->current_slot = (candidate + 1) % DUAL_BUFFER_SLOTS;
+        return candidate;
+      }
+    }
+    if (harvest_completions(ctx, true) < 0) {
+      return -1;
+    }
+  }
+}
+
 /**
  * 等待所有待确认�?ACK
  */
@@ -182,7 +203,9 @@ static int scp_rdma_send_sync(scp_rdma_context_t *ctx, rdma_trans_wr_t *wr) {
     fprintf(stderr, "Failed to post ACK receive\n");
     return -1;
   }
+#ifdef SCP_DEBUG
   fprintf(stderr, "[SENDER DEBUG] sync: post_recv_ack slot=0\n");
+#endif
 
   /* 2. RDMA Write (数据/元数�? */
   if (rdma_trans_post(&ctx->res, wr, &ctx->rdma_config)) {
@@ -205,7 +228,9 @@ static int scp_rdma_send_sync(scp_rdma_context_t *ctx, rdma_trans_wr_t *wr) {
   cdc->signal_type = 0; /* DATA_READY */
   cdc->client_is_write = 1;
 
+#ifdef SCP_DEBUG
   fprintf(stderr, "[SENDER DEBUG] send sync DATA_READY slot=0\n");
+#endif
   if (post_send_cdc(ctx->res.cdc_send_buf, ctx->res.qp, ctx->res.cdc_mr)) {
     fprintf(stderr, "Failed to post CDC sync\n");
     ctx->slot_free[0] = true;
@@ -217,7 +242,9 @@ static int scp_rdma_send_sync(scp_rdma_context_t *ctx, rdma_trans_wr_t *wr) {
   if (wait_for_slot(ctx, 0) < 0) {
     return -1;
   }
+#ifdef SCP_DEBUG
   fprintf(stderr, "[SENDER DEBUG] sync: ACK received slot=0\n");
+#endif
 
   return 0;
 }
@@ -285,6 +312,7 @@ int scp_rdma_init(scp_rdma_context_t *ctx, const scp_rdma_config_t *cfg) {
 
 static int scp_prepare_transfer_resources(scp_rdma_context_t *ctx,
                                           rdma_trans_wr_t *wr, size_t len) {
+  (void)len;
   /* 关键修正：使用四缓冲总大小进行注册和握手 */
   /* MR 必须覆盖四个 slot，每�?slot 可容纳一个完整的数据�?*/
   wr->wr_len = SCP_MULTI_BUFFER_TOTAL_SIZE;
@@ -352,7 +380,7 @@ static int scp_send_symlink(scp_rdma_context_t *ctx, const char *local_path,
   int slot = 0;
   char *slot_base = (char *)ctx->slot_buf[slot];
   scp_data_chunk_t *data_header = (scp_data_chunk_t *)slot_base;
-  char *data_ptr = slot_base + sizeof(scp_data_chunk_t);
+  char *data_ptr = slot_base + SCP_DATA_OFFSET;
 
   memset(data_header, 0, sizeof(scp_data_chunk_t));
   scp_init_packet_header(&data_header->header, SCP_CMD_FILE_DATA,
@@ -367,7 +395,7 @@ static int scp_send_symlink(scp_rdma_context_t *ctx, const char *local_path,
   rdma_trans_wr_t wr_data = {.op_type = RDMA_OP_WRITE,
                              .sges = ctx->session_sge,
                              .sge_count = 1,
-                             .wr_len = sizeof(scp_data_chunk_t) + len,
+                             .wr_len = SCP_DATA_OFFSET + (size_t)len,
                              .remote_offset =
                                  (uint64_t)slot * SCP_COMBINED_CHUNK_SIZE};
 
@@ -391,6 +419,54 @@ static int scp_send_symlink(scp_rdma_context_t *ctx, const char *local_path,
     - 0: 成功
     - -1: 失败
 */
+/* 内部辅助：完整读取 count 字节，处理 EINTR 和短读（兼容 O_DIRECT 4KB 对齐） */
+static ssize_t pread_full(int fd, void *buf, size_t count, off_t offset,
+                          bool *use_direct_io) {
+  size_t total = 0;
+  while (total < count) {
+    size_t remain = count - total;
+    size_t req_len = remain;
+    if (*use_direct_io) {
+      /* O_DIRECT 要求读取大小为 4KB 倍数，向上取整 */
+      req_len = (remain + 4095) & ~(size_t)4095;
+    }
+
+    ssize_t n = pread(fd, (char *)buf + total, req_len, offset + (off_t)total);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      if (*use_direct_io && errno == EINVAL) {
+        /* 文件系统/块设备不满足 O_DIRECT 对齐要求，清除 O_DIRECT 回退普通读 */
+        int flags = fcntl(fd, F_GETFL);
+        if (flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_DIRECT) == 0) {
+          *use_direct_io = false;
+          continue;
+        }
+      }
+      return -1;
+    }
+    if (n == 0) {
+      /* 文件被截断导致提前 EOF */
+      break;
+    }
+
+    if ((size_t)n > remain) {
+      n = (ssize_t)remain; /* 裁剪到实际文件剩余大小 */
+    }
+    total += (size_t)n;
+
+    /* 若 O_DIRECT 发生非 4KB 对齐短读，后续偏移不再对齐，切换为普通读继续 */
+    if (*use_direct_io && total < count && (total & 4095) != 0) {
+      int flags = fcntl(fd, F_GETFL);
+      if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+        return -1;
+      }
+      *use_direct_io = false;
+    }
+  }
+  return (ssize_t)total;
+}
+
 int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
                   const char *remote_path) {
 
@@ -404,11 +480,15 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
   /* O_DIRECT �?read/pread �?DMA 路径，磁盘数据直接到用户�?MR 缓冲区，
    * 消除 CPU 拷贝。如果文件系统不支持 O_DIRECT 则自动回退到普�?read�?*/
   bool use_direct_io = false;
-  int fd = open(local_path, O_RDONLY | O_DIRECT);
-  if (fd >= 0) {
-    use_direct_io = true;
-  } else {
-    /* O_DIRECT 打开失败（如 tmpfs 不支持），回退到普通模�?*/
+  int fd = -1;
+  if (st.st_size >= SCP_DIRECT_IO_THRESHOLD) {
+    fd = open(local_path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+      use_direct_io = true;
+    }
+  }
+  if (fd < 0) {
+    /* Small file (<64KB) or filesystem without O_DIRECT: fallback to normal read */
     fd = open(local_path, O_RDONLY);
     if (fd < 0) {
       perror("open");
@@ -481,11 +561,10 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
   }
 
   for (uint32_t i = 0; i < total_chunks; i++) {
-    int slot = ctx->current_slot;
-
-    /* 1. 等待当前 slot 变为空闲 */
-    if (wait_for_slot(ctx, slot) < 0) {
-      fprintf(stderr, "dual-buffer: wait_for_slot failed for slot %d\n", slot);
+    /* 1. 获取任意空闲 slot（支持乱序 ACK 复用，消除队头阻塞） */
+    int slot = acquire_free_slot(ctx);
+    if (slot < 0) {
+      fprintf(stderr, "dual-buffer: acquire_free_slot failed\n");
       close(fd);
       return -1;
     }
@@ -501,20 +580,17 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
     if (offset + to_read > file_size)
       to_read = (size_t)(file_size - offset);
 
-    ssize_t n;
-    if (use_direct_io) {
-      /* O_DIRECT 要求读取大小为块大小倍数，向上取整到 4KB */
-      size_t aligned_size = (to_read + 4095) & ~(size_t)4095;
-      n = pread(fd, data_ptr, aligned_size, (off_t)offset);
-      /* pread 返回实际读到的字节数（可能小�?aligned_size�?*/
-      if (n > (ssize_t)to_read)
-        n = (ssize_t)to_read; /* 裁剪到实际文件剩余大�?*/
-    } else {
-      /* 普通模式回退 */
-      n = pread(fd, data_ptr, to_read, (off_t)offset);
+    ssize_t n =
+        pread_full(fd, data_ptr, to_read, (off_t)offset, &use_direct_io);
+    if (n != (ssize_t)to_read) {
+      fprintf(
+          stderr,
+          "Failed to read chunk %u (offset=%llu, expected=%zu, got=%zd): %s\n",
+          i, (unsigned long long)offset, to_read, n,
+          (n < 0) ? strerror(errno) : "unexpected EOF");
+      close(fd);
+      return -1;
     }
-    if (n <= 0)
-      break;
 
     /* 3. 填充数据�?*/
     scp_data_chunk_t *data_header = (scp_data_chunk_t *)slot_base;
@@ -527,7 +603,9 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
     data_header->offset = offset;
 
     /* 4. 预发�?ACK 接收（使�?slot 作为 wr_id 标识�?*/
+#ifdef SCP_DEBUG
     fprintf(stderr, "[SENDER DEBUG] post_recv_ack slot=%d\n", slot);
+#endif
     rdma_cdc_t *ack_buf = rdma_cdc_acquire_post_buf(&ctx->res);
     if (!ack_buf ||
         post_receive_cdc_ex(ack_buf, ctx->res.qp, ctx->res.cdc_mr,
@@ -538,29 +616,20 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
       return -1;
     }
 
-    /* 5. 使用 2-SGE scatter/gather 发送：header + data（跳过中�?pad�?*/
-    /* SGE[0] = header (slot_base 起始，CPU 填写的元数据)
-     * SGE[1] = data   (slot_base + SCP_DATA_OFFSET，O_DIRECT DMA 的文件数�?
-     * RDMA NIC 自动聚合两段数据，写到远端时 [header|data] 紧密排列，无 pad */
-    rdma_trans_sge_t data_sges[2];
+    /* 5. Single-SGE aligned RDMA Write: [header + 4KB align gap + data]
+     * Keep receiver data_ptr at slot_base + SCP_DATA_OFFSET (4KB aligned)
+     * so receiver can use O_DIRECT zero-copy DMA writes directly to NVMe. */
+    rdma_trans_sge_t data_sge;
+    data_sge.buf = slot_base;
+    data_sge.buf_len = SCP_DATA_OFFSET + (size_t)n;
+    data_sge.mr = ctx->session_mr;
 
-    /* SGE[0]: 数据块头 */
-    data_sges[0].buf = slot_base;
-    data_sges[0].buf_len = sizeof(scp_data_chunk_t);
-    data_sges[0].mr = ctx->session_mr;
-
-    /* SGE[1]: 文件数据�?KB 对齐区域，O_DIRECT DMA 目标�?*/
-    data_sges[1].buf = data_ptr;
-    data_sges[1].buf_len = (size_t)n;
-    data_sges[1].mr = ctx->session_mr;
-
-    /* 设置远程地址偏移，确保写入正确的远程 slot */
     uint64_t remote_slot_offset = (uint64_t)slot * SCP_COMBINED_CHUNK_SIZE;
 
     rdma_trans_wr_t wr_data = {.op_type = RDMA_OP_WRITE,
-                               .sges = data_sges,
-                               .sge_count = 2,
-                               .wr_len = sizeof(scp_data_chunk_t) + n,
+                               .sges = &data_sge,
+                               .sge_count = 1,
+                               .wr_len = SCP_DATA_OFFSET + (size_t)n,
                                .remote_offset = remote_slot_offset};
 
     if (rdma_trans_post(&ctx->res, &wr_data, &ctx->rdma_config)) {
@@ -569,22 +638,24 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
       return -1;
     }
 
-    /* 异步模式：不等待 RDMA Write 完成，信�?IB 顺序规则 */
-    /* DEBUG: 打印发送的 chunk 信息，包括远程偏�?*/
+#ifdef SCP_DEBUG
     fprintf(stderr,
             "[SENDER DEBUG] chunk %u: slot=%d, local=%p, remote_offset=%llu, "
             "size=%zd\n",
             i, slot, (void *)slot_base, (unsigned long long)remote_slot_offset,
             n);
+#endif
 
-    /* 6. 发�?CDC 信号 (�?slot_id) */
+    /* 6. Send CDC DATA_READY with slot_id */
     rdma_cdc_t *cdc = ctx->res.cdc_send_buf;
     memset(cdc, 0, sizeof(*cdc));
-    cdc->slot_id = slot;
+    cdc->slot_id = (uint8_t)slot;
     cdc->signal_type = 0; /* DATA_READY */
     cdc->client_is_write = 1;
 
+#ifdef SCP_DEBUG
     fprintf(stderr, "[SENDER DEBUG] send DATA_READY slot=%d\n", slot);
+#endif
     if (post_send_cdc(ctx->res.cdc_send_buf, ctx->res.qp, ctx->res.cdc_mr)) {
       fprintf(stderr, "dual-buffer: failed to post CDC slot %d\n", slot);
       close(fd);
@@ -594,7 +665,6 @@ int scp_send_file(scp_rdma_context_t *ctx, const char *local_path,
     /* 7. 标记 slot 为忙，切换到下一�?slot */
     ctx->slot_free[slot] = false;
     ctx->pending_acks++;
-    ctx->current_slot = (slot + 1) % DUAL_BUFFER_SLOTS; /* 0->1->2->3->0 轮转 */
 
     offset += n;
     ctx->total_bytes += n;

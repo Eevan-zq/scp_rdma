@@ -21,7 +21,7 @@
 #define SCP_DEFAULT_PORT 1777
 #define SCP_DEFAULT_IB_PORT 1
 #define SCP_DEFAULT_GID_IDX 3
-#define SCP_DEFAULT_DEV_NAME "xscale_2"
+#define SCP_DEFAULT_DEV_NAME "mlx5_0"
 
 /* 进度回调函数类型 */
 typedef void (*scp_progress_callback_t)(const char *filename,
@@ -52,7 +52,7 @@ typedef struct {
   scp_rdma_config_t config; /* 配置 */
   config_t rdma_config;     /* RDMA库配�?*/
   create_qp_res_t res;      /* RDMA资源 */
-  scp_state_t state;        /* 当前状�?当前传输的状态机的状�?/
+  scp_state_t state;        /* current transfer state */
 
   /* 统计信息 */
   uint64_t total_bytes;    /* 总传输字节数 */
@@ -72,8 +72,8 @@ typedef struct {
   struct ibv_mr *session_mr;     /* 会话缓冲区的 MR */
   rdma_trans_sge_t *session_sge; /* 预分配的 SGE 缓存,用于构造发送WR�?*/
 
-/* ========== 四缓冲流水线优化 ========== */
-#define DUAL_BUFFER_SLOTS 4
+/* ========== 多缓冲流水线优化 ========== */
+#define DUAL_BUFFER_SLOTS SCP_MULTI_BUFFER_SLOTS
   void *slot_buf[DUAL_BUFFER_SLOTS];         /* 四个数据缓冲�?*/
   struct ibv_mr *slot_mr[DUAL_BUFFER_SLOTS]; /* 对应�?MR */
   bool slot_free[DUAL_BUFFER_SLOTS];         /* 槽位是否空闲 */

@@ -22,22 +22,59 @@ void scp_rdma_default_config(scp_rdma_config_t *cfg) {
   cfg->ib_port = SCP_DEFAULT_IB_PORT;
   cfg->gid_idx = SCP_DEFAULT_GID_IDX;
   cfg->recursive = false;
-  cfg->verbose = true;
+  cfg->verbose = false;
   cfg->is_server = false;
   cfg->no_link = false; /* 默认：lstat (保留软连接) */
   cfg->progress_cb = scp_default_progress;
 }
 
+char *scp_format_size(uint64_t bytes, char *buf, size_t buflen) {
+  if (bytes >= (1024ULL * 1024ULL * 1024ULL)) {
+    snprintf(buf, buflen, "%.2f GB",
+             (double)bytes / (1024.0 * 1024.0 * 1024.0));
+  } else if (bytes >= (1024ULL * 1024ULL)) {
+    snprintf(buf, buflen, "%.2f MB", (double)bytes / (1024.0 * 1024.0));
+  } else if (bytes >= 1024ULL) {
+    snprintf(buf, buflen, "%.1f KB", (double)bytes / 1024.0);
+  } else {
+    snprintf(buf, buflen, "%llu B", (unsigned long long)bytes);
+  }
+  return buf;
+}
+
 void scp_default_progress(const char *filename, uint64_t transferred,
                           uint64_t total) {
-  float percent = (total > 0) ? (float)transferred * 100 / total : 0;
-  printf("\rProgress: [%-50s] %.1f%% (%llu/%llu bytes) %s",
-         "==================================================" +
-             (50 - (int)(percent / 2)),
-         percent, (unsigned long long)transferred, (unsigned long long)total,
-         filename);
-  if (transferred >= total)
-    printf("\n");
+  static struct timespec last_print = {0, 0};
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  /* 单行刷新节流（200ms）：仅大文件到达 100% 时立即刷新，避免目录传输满屏刷行 */
+  bool is_large_done = (total >= SCP_CHUNK_SIZE && transferred >= total);
+  if (!is_large_done && last_print.tv_sec != 0 &&
+      timespec_diff_sec(&last_print, &now) < 0.2) {
+    return;
+  }
+  last_print = now;
+
+  float percent = (total > 0) ? (float)transferred * 100.0f / (float)total : 100.0f;
+  if (percent > 100.0f)
+    percent = 100.0f;
+  int filled = (int)(percent / 5.0f); /* 20 格紧凑进度条，单行不折行 */
+  if (filled < 0)
+    filled = 0;
+  if (filled > 20)
+    filled = 20;
+
+  const char *base = strrchr(filename, '/');
+  base = base ? (base + 1) : filename;
+
+  char done_buf[32];
+  char total_buf[32];
+  scp_format_size(transferred, done_buf, sizeof(done_buf));
+  scp_format_size(total, total_buf, sizeof(total_buf));
+
+  printf("\r\033[2K[%-20.*s] %5.1f%% (%s/%s) %.28s", filled,
+         "====================", percent, done_buf, total_buf, base);
   fflush(stdout);
 }
 
@@ -113,7 +150,15 @@ int main(int argc, char *argv[]) {
   if (cfg.is_server) {
     if (scp_rdma_init(&ctx, &cfg))
       return 1;
-    scp_receiver_run(&ctx, NULL);
+    int rx_rc = scp_receiver_run(&ctx, NULL);
+    if (rx_rc == 0) {
+      char total_sz[32];
+      scp_format_size(ctx.total_bytes, total_sz, sizeof(total_sz));
+      printf("Total Files: %u, Total Dirs: %u, Total Symlinks: %u, Total Data: "
+             "%llu bytes (%s)\n",
+             ctx.total_files, ctx.total_dirs, ctx.total_symlinks,
+             (unsigned long long)ctx.total_bytes, total_sz);
+    }
     scp_rdma_destroy(&ctx);
     {
       struct timespec app_end;
@@ -174,11 +219,16 @@ int main(int argc, char *argv[]) {
       clock_gettime(CLOCK_MONOTONIC, &end_ts);
       double elapsed = (double)(end_ts.tv_sec - start_ts.tv_sec) +
                        (double)(end_ts.tv_nsec - start_ts.tv_nsec) / 1e9;
-      printf("\nTransmission finished in %.2f seconds.\n", elapsed);
+      double speed_gb =
+          (elapsed > 0.0) ? ((double)ctx.total_bytes / 1e9 / elapsed) : 0.0;
+      char total_sz[32];
+      scp_format_size(ctx.total_bytes, total_sz, sizeof(total_sz));
+      printf("\nTransmission finished in %.2f seconds (%.2f GB/s).\n", elapsed,
+             speed_gb);
       printf("Total Files: %u, Total Dirs: %u, Total Symlinks: %u, Total Data: "
-             "%llu bytes\n",
+             "%llu bytes (%s)\n",
              ctx.total_files, ctx.total_dirs, ctx.total_symlinks,
-             (unsigned long long)ctx.total_bytes);
+             (unsigned long long)ctx.total_bytes, total_sz);
     } else {
       fprintf(stderr, "\nTransmission failed!\n");
     }

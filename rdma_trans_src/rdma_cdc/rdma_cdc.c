@@ -24,9 +24,12 @@ int post_receive_cdc(void *cdc_addr, struct ibv_qp *qp, struct ibv_mr *mr) {
   rc = ibv_post_recv(qp, &rr, &bad_wr);
   if (rc) {
     fprintf(stderr, "rdma_cdc: failed to post RR\n");
-  } else {
+  }
+#ifdef SCP_DEBUG
+  else {
     fprintf(stdout, "rdma_cdc: Receive Request was posted\n");
   }
+#endif
 
   return rc;
 }
@@ -96,9 +99,12 @@ int post_send_cdc(void *cdc_addr, struct ibv_qp *qp, struct ibv_mr *mr) {
   rc = ibv_post_send(qp, &sr, &bad_wr);
   if (rc) {
     fprintf(stderr, "failed to post SR\n");
-  } else {
+  }
+#ifdef SCP_DEBUG
+  else {
     fprintf(stdout, "rdma_cdc: Send Request was posted\n");
   }
+#endif
 
   return rc;
 }
@@ -127,7 +133,9 @@ int rdma_cdc_completion(struct ibv_cq *cq) {
 
     /* 通过 opcode 识别：只有收到对端的信号 (RECV) 才返回成功 */
     if (wc.opcode == IBV_WC_RECV) {
+#ifdef SCP_DEBUG
       fprintf(stderr, "rdma_cdc_completion: RECV wr_id=%lu\n", wc.wr_id);
+#endif
       return 0;
     }
   }

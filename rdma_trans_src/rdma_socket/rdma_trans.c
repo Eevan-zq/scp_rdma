@@ -280,15 +280,20 @@ static int poll_completion(create_qp_res_t *res) {
 // -
 static int post_send(create_qp_res_t *res, rdma_trans_wr_t *msg) {
   struct ibv_send_wr sr;
-  // struct ibv_sge sge;
-  struct ibv_sge *sge_list;
+  struct ibv_sge sge_stack[QP_MAX_SEND_SGE];
+  struct ibv_sge *sge_list = sge_stack;
+  bool heap_alloc = false;
   struct ibv_send_wr *bad_wr = NULL;
   int rc = 0, i = 0;
 
-  sge_list = (struct ibv_sge *)malloc(msg->sge_count * sizeof(struct ibv_sge));
-  if (!sge_list) {
-    rc = 1;
-    return rc;
+  if (msg->sge_count > QP_MAX_SEND_SGE) {
+    sge_list =
+        (struct ibv_sge *)malloc(msg->sge_count * sizeof(struct ibv_sge));
+    if (!sge_list) {
+      rc = 1;
+      return rc;
+    }
+    heap_alloc = true;
   }
 
   for (i = 0; i < msg->sge_count; ++i) {
@@ -317,7 +322,8 @@ static int post_send(create_qp_res_t *res, rdma_trans_wr_t *msg) {
     sr.imm_data = htonl(msg->imm_data); /* Write with Immediate: 设置立即数 */
   } else {
     fprintf(stderr, "failed to post msg post_send \n");
-    free(sge_list);
+    if (heap_alloc)
+      free(sge_list);
     rc = 1;
     return rc;
   }
@@ -334,7 +340,8 @@ static int post_send(create_qp_res_t *res, rdma_trans_wr_t *msg) {
     fprintf(stderr, "failed to post SR\n");
   }
 
-  free(sge_list);
+  if (heap_alloc)
+    free(sge_list);
   return rc;
 }
 
@@ -423,8 +430,10 @@ int sock_established(create_qp_res_t *res, rdma_trans_wr_t *msg,
         goto sock_exit;
       }
     } else {
+#ifdef SCP_DEBUG
       fprintf(stdout, "waiting on port %d for TCP connection\n",
               config->tcp_port);
+#endif
       res->sock = sock_connect(NULL, config->tcp_port);
       if (res->sock < 0) {
         fprintf(stderr,
@@ -592,7 +601,9 @@ int cq_create_async(create_qp_res_t *res, int cq_size) {
   }
 
   res->async_mode = true;
+#ifdef SCP_DEBUG
   fprintf(stdout, "cq_create_async: created async CQ with epoll\n");
+#endif
   return rc;
 }
 
@@ -617,6 +628,9 @@ int rdma_async_wait_completion(create_qp_res_t *res, struct ibv_wc *wc,
   if (ne < 0) {
     fprintf(stderr, "rdma_async_wait_completion: poll_cq error\n");
     return -1;
+  }
+  if (timeout_ms == 0) {
+    return 0; /* 非阻塞检查直接返回，避免热路径额外系统调用 */
   }
 
   /* 2. CQ 为空 —— 排空 comp_channel 上所有残留事件
@@ -708,7 +722,9 @@ int rdma_async_wait_completion(create_qp_res_t *res, struct ibv_wc *wc,
 // - 所以要求两端的用户 都必须提前申请好自己的buf和buf_len
 int mr_create(create_qp_res_t *res, rdma_trans_wr_t *msg) {
 
+#ifdef SCP_DEBUG
   fprintf(stderr, "you are in mr_create() \n");
+#endif
   int mr_flags = 0;
   size_t size;
   int rc = 0, i = 0;
@@ -728,17 +744,23 @@ int mr_create(create_qp_res_t *res, rdma_trans_wr_t *msg) {
     }
   }
 
+#ifdef SCP_DEBUG
   fprintf(stderr, "mr_create  msg->wr_len: %ld \n", msg->wr_len);
   fprintf(stderr, "mr_create  size: %ld \n", size);
+#endif
 
   if (!msg->sges || !msg->sges[0].buf) {
+#ifdef SCP_DEBUG
     fprintf(stderr, "mr_create  server should be here 1 \n");
+#endif
     // msg->wr_len = size;
     msg->sge_count = 1;
     msg->sges =
         (rdma_trans_sge_t *)malloc(sizeof(rdma_trans_sge_t) * msg->sge_count);
     for (i = 0; i < msg->sge_count; ++i) {
+#ifdef SCP_DEBUG
       fprintf(stderr, "mr_create  server should be here 2 \n");
+#endif
       msg->sges[i].buf =
           (char *)malloc(size); // - 这地方以后 malloc时候需要注意 -
       msg->sges[i].buf_len = size;
@@ -933,7 +955,7 @@ static int modify_qp_to_rts(struct ibv_qp *qp) {
   attr.qp_state = IBV_QPS_RTS;
   attr.timeout = 0x12;
   attr.retry_cnt = 6;
-  attr.rnr_retry = 0;
+  attr.rnr_retry = 7;
   attr.sq_psn = 0;
   attr.max_rd_atomic = 1;
   flags = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
@@ -983,7 +1005,7 @@ static int connect_qp(create_qp_res_t *res, rdma_trans_wr_t *msg,
   remote_con_data.mrs.rkey = ntohl(tmp_con_data.mrs.rkey);
   remote_con_data.mrs.len = ntohll(tmp_con_data.mrs.len);
   remote_con_data.qp_num = ntohl(tmp_con_data.qp_num);
-  remote_con_data.lid = ntohl(tmp_con_data.lid);
+  remote_con_data.lid = ntohs(tmp_con_data.lid);
   // remote_con_data.mr_count = ntohl(tmp_con_data.mr_count);
   memcpy(remote_con_data.gid, tmp_con_data.gid, 16);
 
@@ -992,10 +1014,6 @@ static int connect_qp(create_qp_res_t *res, rdma_trans_wr_t *msg,
   res->remote_props =
       (struct cm_con_data_ex_t *)malloc(sizeof(struct cm_con_data_ex_t));
   memcpy(res->remote_props, &remote_con_data, sizeof(struct cm_con_data_ex_t));
-
-  if (config->gid_idx >= 0) {
-    uint8_t *p = remote_con_data.gid;
-  }
 
   struct ibv_qp_attr query_attr;
   struct ibv_qp_init_attr init_attr;
@@ -1149,7 +1167,9 @@ int rdma_context_init(create_qp_res_t *res, config_t *config) {
     context_res_exit(res, rc, dev_list);
     return rc;
   }
+#ifdef SCP_DEBUG
   fprintf(stdout, "found %d device(s)\n", num_devices);
+#endif
 
   /* search for the specific device we want to work with */
   for (i = 0; i < num_devices; i++) {
