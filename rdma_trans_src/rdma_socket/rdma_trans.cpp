@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -150,55 +151,54 @@ int sock_sync_data(int sock, int xfer_size, const char *local_data,
   return 0;
 }
 
-int sock_async_data(RdmaResources &res, WorkRequest &msg, const Config &config) {
-  if (!config.server_name.empty()) {
-    size_t length = msg.wr_len;
-    size_t written = 0;
-    while (written < sizeof(size_t)) {
-      ssize_t rc = write(res.sock,
-                         reinterpret_cast<const char *>(&length) + written,
-                         sizeof(size_t) - written);
-      if (rc < 0) {
-        if (errno == EINTR)
-          continue;
-        std::fprintf(
-            stderr,
-            "Failed writing length data during sock_async_data (errno=%d)\n",
-            errno);
-        return -1;
-      }
-      if (rc == 0) {
-        return -1;
-      }
-      written += static_cast<size_t>(rc);
-    }
-    return 0;
+int negotiate_handshake_init(RdmaResources &res, WorkRequest &msg,
+                             const Config &config) {
+  int local_qps = std::clamp(config.num_qps, 1, kMaxQps);
+  bool local_explicit = config.num_qps_explicit;
+  bool is_server = config.server_name.empty();
+
+  HandshakeInit local_init{};
+  local_init.wr_len = htonll(msg.wr_len);
+  local_init.num_qps = htonl(static_cast<uint32_t>(local_qps));
+  local_init.flags = htonl(local_explicit ? 1u : 0u);
+
+  HandshakeInit remote_init{};
+  if (sock_sync_data(res.sock, static_cast<int>(sizeof(HandshakeInit)),
+                     reinterpret_cast<const char *>(&local_init),
+                     reinterpret_cast<char *>(&remote_init)) != 0) {
+    std::fprintf(stderr, "Failed to exchange handshake init\n");
+    return -1;
   }
 
-  if (msg.wr_len != 0) {
-    return 0;
+  int peer_qps =
+      std::clamp(static_cast<int>(ntohl(remote_init.num_qps)), 1, kMaxQps);
+  bool peer_explicit = (ntohl(remote_init.flags) & 1u) != 0;
+
+  int client_qps = is_server ? peer_qps : local_qps;
+  int server_qps = is_server ? local_qps : peer_qps;
+  bool client_explicit = is_server ? peer_explicit : local_explicit;
+  bool server_explicit = is_server ? local_explicit : peer_explicit;
+
+  int effective = 1;
+  if (client_explicit && !server_explicit) {
+    effective = client_qps;
+  } else if (!client_explicit && server_explicit) {
+    effective = server_qps;
+  } else {
+    effective = std::min(client_qps, server_qps);
+  }
+  res.num_qps = std::clamp(effective, 1, kMaxQps);
+
+  if (msg.wr_len == 0) {
+    msg.wr_len = ntohll(remote_init.wr_len);
   }
 
-  size_t remote_len = 0;
-  size_t total_read_bytes = 0;
-  while (total_read_bytes < sizeof(size_t)) {
-    ssize_t read_bytes = read(
-        res.sock, reinterpret_cast<char *>(&remote_len) + total_read_bytes,
-        sizeof(size_t) - total_read_bytes);
-    if (read_bytes > 0) {
-      total_read_bytes += static_cast<size_t>(read_bytes);
-    } else if (read_bytes == 0) {
-      std::fprintf(stderr, "Peer closed connection during sock_async_data\n");
-      return -1;
-    } else {
-      if (errno == EINTR)
-        continue;
-      std::fprintf(stderr, "Read error during sock_async_data (errno=%d)\n",
-                   errno);
-      return -1;
-    }
-  }
-  msg.wr_len = remote_len;
+#ifdef SCP_DEBUG
+  std::fprintf(stdout,
+               "Negotiated QPs=%d (client=%d explicit=%d, server=%d explicit=%d)\n",
+               res.num_qps, client_qps, client_explicit ? 1 : 0, server_qps,
+               server_explicit ? 1 : 0);
+#endif
   return 0;
 }
 
@@ -233,7 +233,13 @@ int poll_completion(RdmaResources &res) {
   return 1;
 }
 
-int post_send_wr(RdmaResources &res, const WorkRequest &msg) {
+int post_send_wr(RdmaResources &res, const WorkRequest &msg, int qp_idx) {
+  struct ibv_qp *target_qp = res.qp(qp_idx);
+  if (!target_qp) {
+    std::fprintf(stderr, "invalid qp_idx=%d in post_send_wr\n", qp_idx);
+    return 1;
+  }
+
   std::array<struct ibv_sge, kQpMaxSendSge> sge_stack{};
   std::vector<struct ibv_sge> sge_heap;
   struct ibv_sge *sge_list = sge_stack.data();
@@ -281,9 +287,9 @@ int post_send_wr(RdmaResources &res, const WorkRequest &msg) {
   }
 
   struct ibv_send_wr *bad_wr = nullptr;
-  int rc = ibv_post_send(res.qp, &sr, &bad_wr);
+  int rc = ibv_post_send(target_qp, &sr, &bad_wr);
   if (rc) {
-    std::fprintf(stderr, "failed to post SR\n");
+    std::fprintf(stderr, "failed to post SR on qp %d\n", qp_idx);
   }
   return rc;
 }
@@ -302,8 +308,8 @@ int mr_create(RdmaResources &res, WorkRequest &msg) {
     }
     size = res.remote_props->mrs.len;
   }
-
   (void)size;
+
 #ifdef SCP_DEBUG
   std::fprintf(stderr, "mr_create  msg->wr_len: %zu \n", msg.wr_len);
   std::fprintf(stderr, "mr_create  size: %zu \n", size);
@@ -322,27 +328,23 @@ int mr_create(RdmaResources &res, WorkRequest &msg) {
   }
 
   if (!res.cdc_mr) {
-    const int slots = kCdcRecvSlots;
-    auto storage = std::make_unique<CdcMessage[]>(static_cast<size_t>(slots + 1));
-    std::memset(storage.get(), 0, sizeof(CdcMessage) * static_cast<size_t>(slots + 1));
+    int active_qps = res.num_qps > 0 ? res.num_qps : 1;
+    if (res.cdc_recv_slots_per_qp < kMinCdcRecvSlotsPerQp) {
+      res.cdc_recv_slots_per_qp = kDefaultCdcRecvSlots;
+    }
+    size_t total_slots =
+        static_cast<size_t>(active_qps) *
+        static_cast<size_t>(res.cdc_recv_slots_per_qp + 1);
+    auto storage = std::make_unique<CdcMessage[]>(total_slots);
+    std::memset(storage.get(), 0, sizeof(CdcMessage) * total_slots);
 
-    size_t total_size = sizeof(CdcMessage) * static_cast<size_t>(slots + 1);
+    size_t total_size = sizeof(CdcMessage) * total_slots;
     res.cdc_mr = ibv_reg_mr(res.pd, storage.get(), total_size, mr_flags);
     if (!res.cdc_mr) {
       std::fprintf(stderr, "CDC: Failed to register MR for CDC message\n");
       return 1;
     }
-
     res.cdc_storage = std::move(storage);
-    res.cdc_recv_slots = slots;
-    res.cdc_recv_bufs.resize(static_cast<size_t>(slots));
-    for (int idx = 0; idx < slots; ++idx) {
-      res.cdc_recv_bufs[static_cast<size_t>(idx)] = &res.cdc_storage[idx];
-    }
-    res.cdc_send_buf = &res.cdc_storage[slots];
-    res.cdc_recv_post_idx = 0;
-    res.cdc_recv_cons_idx = 0;
-    res.cdc_last_consumed = res.cdc_recv_bufs[0];
   }
 
   return 0;
@@ -417,8 +419,8 @@ int modify_qp_to_rts(struct ibv_qp *qp) {
   return rc;
 }
 
-int connect_qp(RdmaResources &res, const WorkRequest &msg,
-               const Config &config) {
+int connect_qps(RdmaResources &res, const WorkRequest &msg,
+                const Config &config) {
   union ibv_gid my_gid {};
   if (config.gid_idx >= 0) {
     int rc = ibv_query_gid(res.ib_ctx, static_cast<uint8_t>(config.ib_port),
@@ -430,105 +432,126 @@ int connect_qp(RdmaResources &res, const WorkRequest &msg,
     }
   }
 
-  CmConDataEx local_con_data{};
-  CmConDataEx tmp_con_data{};
+  CmConDataBase local_con_data{};
+  CmConDataBase tmp_con_data{};
   local_con_data.mrs.addr =
       htonll(reinterpret_cast<uintptr_t>(msg.sges[0].buf));
   local_con_data.mrs.rkey = htonl(msg.sges[0].mr->rkey);
   local_con_data.mrs.len = htonll(msg.wr_len);
-  local_con_data.qp_num = htonl(res.qp->qp_num);
+  local_con_data.num_qps = htonl(static_cast<uint32_t>(res.num_qps));
   local_con_data.lid = htons(res.port_attr.lid);
   std::memcpy(local_con_data.gid, &my_gid, 16);
 
-  if (sock_sync_data(res.sock, static_cast<int>(sizeof(CmConDataEx)),
+  if (sock_sync_data(res.sock, static_cast<int>(sizeof(CmConDataBase)),
                      reinterpret_cast<const char *>(&local_con_data),
                      reinterpret_cast<char *>(&tmp_con_data)) < 0) {
     std::fprintf(stderr, "failed to exchange connection data between sides\n");
     return 1;
   }
 
-  auto remote_con_data = std::make_unique<CmConDataEx>();
+  auto remote_con_data = std::make_unique<CmConDataBase>();
   remote_con_data->mrs.addr = ntohll(tmp_con_data.mrs.addr);
   remote_con_data->mrs.rkey = ntohl(tmp_con_data.mrs.rkey);
   remote_con_data->mrs.len = ntohll(tmp_con_data.mrs.len);
-  remote_con_data->qp_num = ntohl(tmp_con_data.qp_num);
+  remote_con_data->num_qps = ntohl(tmp_con_data.num_qps);
   remote_con_data->lid = ntohs(tmp_con_data.lid);
   std::memcpy(remote_con_data->gid, tmp_con_data.gid, 16);
 
+  if (static_cast<int>(remote_con_data->num_qps) != res.num_qps) {
+    std::fprintf(stderr, "QP count mismatch during connect: local=%d remote=%u\n",
+                 res.num_qps, remote_con_data->num_qps);
+    return 1;
+  }
+
   res.remote_props = std::move(remote_con_data);
 
-  struct ibv_qp_attr query_attr {};
-  struct ibv_qp_init_attr init_attr {};
-  int rc = ibv_query_qp(res.qp, &query_attr, IBV_QP_STATE, &init_attr);
-  if (rc == 0 && query_attr.qp_state == IBV_QPS_RESET) {
-    rc = modify_qp_to_init(res.qp, config);
-    if (rc) {
-      std::fprintf(stderr, "change QP state to INIT failed\n");
-      return rc;
+  std::vector<uint32_t> local_qp_nums(static_cast<size_t>(res.num_qps));
+  std::vector<uint32_t> tmp_qp_nums(static_cast<size_t>(res.num_qps));
+  for (int q = 0; q < res.num_qps; ++q) {
+    local_qp_nums[static_cast<size_t>(q)] =
+        htonl(res.qps[static_cast<size_t>(q)]->qp_num);
+  }
+
+  int qpn_bytes = static_cast<int>(static_cast<size_t>(res.num_qps) *
+                                   sizeof(uint32_t));
+  if (sock_sync_data(res.sock, qpn_bytes,
+                     reinterpret_cast<const char *>(local_qp_nums.data()),
+                     reinterpret_cast<char *>(tmp_qp_nums.data())) < 0) {
+    std::fprintf(stderr, "failed to exchange QPN list between sides\n");
+    return 1;
+  }
+
+  res.remote_qp_nums.resize(static_cast<size_t>(res.num_qps));
+  for (int q = 0; q < res.num_qps; ++q) {
+    res.remote_qp_nums[static_cast<size_t>(q)] =
+        ntohl(tmp_qp_nums[static_cast<size_t>(q)]);
+  }
+
+  for (int q = 0; q < res.num_qps; ++q) {
+    struct ibv_qp *qp_handle = res.qps[static_cast<size_t>(q)];
+    struct ibv_qp_attr query_attr {};
+    struct ibv_qp_init_attr init_attr {};
+    int rc = ibv_query_qp(qp_handle, &query_attr, IBV_QP_STATE, &init_attr);
+    if (rc != 0 || query_attr.qp_state != IBV_QPS_RESET) {
+      std::fprintf(stderr, "QP %d not in RESET state\n", q);
+      return 1;
+    }
+
+    if (modify_qp_to_init(qp_handle, config)) {
+      std::fprintf(stderr, "change QP %d state to INIT failed\n", q);
+      return 1;
     }
 
     if (config.sync_mode == SyncMode::Cdc) {
-      CdcMessage *buf = res.acquire_cdc_post_buf();
-      rc = post_receive_cdc(buf, res.qp, res.cdc_mr);
-      if (rc) {
-        std::fprintf(stderr, "in connect qp: post_receive_cdc failed\n");
-        return rc;
+      for (int j = 0; j < res.cdc_recv_slots_per_qp; ++j) {
+        int id = q * res.cdc_recv_slots_per_qp + j;
+        CdcMessage *buf = res.cdc_recv_buf_ptr(id);
+        if (!buf ||
+            post_receive_cdc_ex(buf, qp_handle, res.cdc_mr,
+                                static_cast<uint64_t>(id))) {
+          std::fprintf(stderr,
+                       "in connect_qps: post_receive_cdc_ex failed (qp=%d slot=%d)\n",
+                       q, j);
+          return 1;
+        }
       }
     }
 
-    rc = modify_qp_to_rtr(res.qp, res.remote_props->qp_num,
-                          res.remote_props->lid, res.remote_props->gid,
-                          config);
-    if (rc) {
-      std::fprintf(stderr, "failed to modify QP state to RTR\n");
-      return rc;
+    if (modify_qp_to_rtr(qp_handle, res.remote_qp_nums[static_cast<size_t>(q)],
+                         res.remote_props->lid, res.remote_props->gid,
+                         config)) {
+      std::fprintf(stderr, "failed to modify QP %d state to RTR\n", q);
+      return 1;
     }
 
-    rc = modify_qp_to_rts(res.qp);
-    if (rc) {
-      std::fprintf(stderr, "failed to modify QP state to RTS\n");
-      return rc;
+    if (modify_qp_to_rts(qp_handle)) {
+      std::fprintf(stderr, "failed to modify QP %d state to RTS\n", q);
+      return 1;
     }
   }
 
-  return rc;
+  /* 建链屏障：确保双端所有 QP 均已进入 RTS 且预发布满 RR 后再开始收发 */
+  char ready_tx = 'R';
+  char ready_rx = 0;
+  if (sock_sync_data(res.sock, 1, &ready_tx, &ready_rx) < 0 ||
+      ready_rx != 'R') {
+    std::fprintf(stderr, "failed post-RTS TCP barrier\n");
+    return 1;
+  }
+
+  return 0;
 }
 
 } // namespace
-
-CdcMessage *RdmaResources::acquire_cdc_post_buf() {
-  if (cdc_recv_bufs.empty() || cdc_recv_slots == 0) {
-    return nullptr;
-  }
-  CdcMessage *buf = cdc_recv_bufs[static_cast<size_t>(cdc_recv_post_idx)];
-  cdc_recv_post_idx = (cdc_recv_post_idx + 1) % cdc_recv_slots;
-  return buf;
-}
-
-CdcMessage *RdmaResources::consume_cdc_buf() {
-  if (cdc_recv_bufs.empty() || cdc_recv_slots == 0) {
-    return nullptr;
-  }
-  CdcMessage *buf = cdc_recv_bufs[static_cast<size_t>(cdc_recv_cons_idx)];
-  cdc_recv_cons_idx = (cdc_recv_cons_idx + 1) % cdc_recv_slots;
-  cdc_last_consumed = buf;
-  return buf;
-}
 
 void RdmaResources::destroy() {
   if (cdc_mr) {
     ibv_dereg_mr(cdc_mr);
     cdc_mr = nullptr;
   }
-  cdc_send_buf = nullptr;
-  cdc_recv_bufs.clear();
   cdc_storage.reset();
-  cdc_recv_slots = 0;
-  cdc_recv_post_idx = 0;
-  cdc_recv_cons_idx = 0;
-  cdc_last_consumed = nullptr;
 
-  qp_destroy(*this);
+  qp_destroy_all(*this);
   cq_destroy(*this);
   pd_destroy(*this);
 
@@ -544,7 +567,10 @@ void RdmaResources::destroy() {
     }
     sock = -1;
   }
+  remote_qp_nums.clear();
   remote_props.reset();
+  num_qps = 0;
+  cdc_recv_slots_per_qp = kDefaultCdcRecvSlots;
 }
 
 int sock_established(RdmaResources &res, WorkRequest &msg, const Config &config) {
@@ -574,8 +600,7 @@ int sock_established(RdmaResources &res, WorkRequest &msg, const Config &config)
     }
   }
 
-  if (sock_async_data(res, msg, config) != 0) {
-    std::fprintf(stderr, "sock_async_data failed\n");
+  if (negotiate_handshake_init(res, msg, config) != 0) {
     if (res.sock >= 0) {
       close(res.sock);
       res.sock = -1;
@@ -649,8 +674,7 @@ int cq_create_async(RdmaResources &res, int cq_size) {
     return 1;
   }
 
-  res.cq =
-      ibv_create_cq(res.ib_ctx, cq_size, nullptr, res.comp_channel, 0);
+  res.cq = ibv_create_cq(res.ib_ctx, cq_size, nullptr, res.comp_channel, 0);
   if (!res.cq) {
     std::fprintf(stderr, "cq_create_async: failed to create CQ with %d entries\n",
                  cq_size);
@@ -777,8 +801,12 @@ void mr_destroy(WorkRequest &msg) {
   }
 }
 
-int qp_create(RdmaResources &res, int max_send_wr, int max_recv_wr,
-              int max_send_sge, int max_recv_sge) {
+int qp_create_all(RdmaResources &res, int num_qps, int max_send_wr,
+                  int max_recv_wr, int max_send_sge, int max_recv_sge) {
+  qp_destroy_all(res);
+  res.num_qps = std::clamp(num_qps, 1, kMaxQps);
+  res.qps.resize(static_cast<size_t>(res.num_qps), nullptr);
+
   struct ibv_qp_init_attr qp_init_attr {};
   qp_init_attr.qp_type = IBV_QPT_RC;
   qp_init_attr.sq_sig_all = 0;
@@ -790,10 +818,13 @@ int qp_create(RdmaResources &res, int max_send_wr, int max_recv_wr,
   qp_init_attr.cap.max_recv_sge = static_cast<uint32_t>(max_recv_sge);
   qp_init_attr.cap.max_inline_data = 64;
 
-  res.qp = ibv_create_qp(res.pd, &qp_init_attr);
-  if (!res.qp) {
-    std::fprintf(stderr, "failed to create QP\n");
-    return 1;
+  for (int q = 0; q < res.num_qps; ++q) {
+    res.qps[static_cast<size_t>(q)] = ibv_create_qp(res.pd, &qp_init_attr);
+    if (!res.qps[static_cast<size_t>(q)]) {
+      std::fprintf(stderr, "failed to create QP %d/%d\n", q + 1, res.num_qps);
+      qp_destroy_all(res);
+      return 1;
+    }
   }
 
   gettimeofday(&res.start_time, nullptr);
@@ -801,13 +832,16 @@ int qp_create(RdmaResources &res, int max_send_wr, int max_recv_wr,
   return 0;
 }
 
-void qp_destroy(RdmaResources &res) {
-  if (res.qp) {
-    if (ibv_destroy_qp(res.qp)) {
-      std::fprintf(stderr, "failed to destroy QP\n");
+void qp_destroy_all(RdmaResources &res) {
+  for (auto *&qp_handle : res.qps) {
+    if (qp_handle) {
+      if (ibv_destroy_qp(qp_handle)) {
+        std::fprintf(stderr, "failed to destroy QP\n");
+      }
+      qp_handle = nullptr;
     }
-    res.qp = nullptr;
   }
+  res.qps.clear();
   res.is_alive = false;
   res.start_time.tv_sec = 0;
   res.start_time.tv_usec = 0;
@@ -872,19 +906,26 @@ int context_init(RdmaResources &res, Config &config) {
 }
 
 int trans_init(RdmaResources &res, WorkRequest &msg, const Config &config) {
+  int target_qps = res.num_qps > 0 ? res.num_qps : config.num_qps;
+  if (!res.is_alive || static_cast<int>(res.qps.size()) != target_qps) {
+    if (qp_create_all(res, target_qps, kQpMaxSendWr, kQpMaxRecvWr,
+                      kQpMaxSendSge, kQpMaxRecvSge)) {
+      return 1;
+    }
+  }
   if (mr_create(res, msg)) {
     std::fprintf(stderr, "mr_create failed register mr\n");
     return 1;
   }
-  if (connect_qp(res, msg, config)) {
+  if (connect_qps(res, msg, config)) {
     std::fprintf(stderr, "failed to connect QPs\n");
     return 1;
   }
   return 0;
 }
 
-int trans_post(RdmaResources &res, const WorkRequest &msg) {
-  if (post_send_wr(res, msg)) {
+int trans_post(RdmaResources &res, const WorkRequest &msg, int qp_idx) {
+  if (post_send_wr(res, msg, qp_idx)) {
     std::fprintf(stderr, "failed to post SR\n");
     return 1;
   }

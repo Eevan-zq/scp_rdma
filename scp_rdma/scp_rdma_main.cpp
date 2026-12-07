@@ -1,5 +1,5 @@
 /*
- * scp_rdma_main.cpp - SCP over RDMA 主程序入口 (C++17)
+ * scp_rdma_main.cpp - SCP over RDMA 主程序入口 (C++17 / Multi-QP)
  */
 
 #include "scp_rdma.hpp"
@@ -88,6 +88,8 @@ void print_usage(const char *progname) {
               scp::kDefaultPort);
   std::printf("  -i <port>   IB port (default: %d)\n", scp::kDefaultIbPort);
   std::printf("  -g <idx>    GID index (default: %d)\n", scp::kDefaultGidIdx);
+  std::printf("  -q <num>    Number of QPs (1-%d, default: %d)\n",
+              scp::kMaxQps, scp::kDefaultNumQps);
   std::printf("  -v          Verbose output\n");
   std::printf("  -h          Show this help\n\n");
   std::printf("Client Mode Options:\n");
@@ -109,7 +111,7 @@ int main(int argc, char *argv[]) {
   cfg.progress_cb = scp::default_progress;
 
   int opt;
-  while ((opt = getopt(argc, argv, "d:p:i:g:vhsro:nl")) != -1) {
+  while ((opt = getopt(argc, argv, "d:p:i:g:q:vhsro:nl")) != -1) {
     switch (opt) {
     case 'd':
       cfg.dev_name = optarg;
@@ -123,6 +125,20 @@ int main(int argc, char *argv[]) {
     case 'g':
       cfg.gid_idx = std::atoi(optarg);
       break;
+    case 'q': {
+      char *endptr = nullptr;
+      long val = std::strtol(optarg, &endptr, 10);
+      if (*optarg == '\0' || (endptr && *endptr != '\0') || val < 1 ||
+          val > scp::kMaxQps) {
+        std::fprintf(stderr,
+                     "Error: invalid -q value '%s' (must be 1-%d)\n", optarg,
+                     scp::kMaxQps);
+        return 1;
+      }
+      cfg.num_qps = static_cast<int>(val);
+      cfg.num_qps_explicit = true;
+      break;
+    }
     case 'v':
       cfg.verbose = true;
       break;
@@ -156,15 +172,16 @@ int main(int argc, char *argv[]) {
     }
     scp::ScpReceiver receiver(session);
     int rx_rc = receiver.run();
+    int active_qps = session.res.num_qps > 0 ? session.res.num_qps : cfg.num_qps;
     if (rx_rc == 0) {
       std::string total_sz = scp::format_size(session.stats.total_bytes);
       std::printf(
           "Total Files: %u, Total Dirs: %u, Total Symlinks: %u, Total Data: "
-          "%llu bytes (%s)\n",
+          "%llu bytes (%s), QPs: %d\n",
           session.stats.total_files, session.stats.total_dirs,
           session.stats.total_symlinks,
           static_cast<unsigned long long>(session.stats.total_bytes),
-          total_sz.c_str());
+          total_sz.c_str(), active_qps);
     }
     session.destroy();
     auto app_end = clock::now();
@@ -216,6 +233,7 @@ int main(int argc, char *argv[]) {
 
   scp::ScpSender sender(session);
   int tx_rc = sender.run(local_path, final_remote_path);
+  int active_qps = session.res.num_qps > 0 ? session.res.num_qps : cfg.num_qps;
   if (tx_rc == 0) {
     auto end_ts = clock::now();
     double elapsed = std::chrono::duration<double>(end_ts - start_ts).count();
@@ -224,8 +242,8 @@ int main(int argc, char *argv[]) {
             ? (static_cast<double>(session.stats.total_bytes) / 1e9 / elapsed)
             : 0.0;
     std::string total_sz = scp::format_size(session.stats.total_bytes);
-    std::printf("\nTransmission finished in %.2f seconds (%.2f GB/s).\n",
-                elapsed, speed_gb);
+    std::printf("\nTransmission finished in %.2f seconds (%.2f GB/s, QPs: %d).\n",
+                elapsed, speed_gb, active_qps);
     std::printf(
         "Total Files: %u, Total Dirs: %u, Total Symlinks: %u, Total Data: "
         "%llu bytes (%s)\n",

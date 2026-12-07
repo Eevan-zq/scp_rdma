@@ -1,5 +1,5 @@
 /*
- * scp_rdma.hpp - SCP over RDMA 公共头文件 (C++17)
+ * scp_rdma.hpp - SCP over RDMA 公共头文件 (C++17 / Multi-QP)
  */
 
 #ifndef SCP_RDMA_HPP_
@@ -24,6 +24,8 @@ namespace scp {
 inline constexpr uint32_t kDefaultPort = 1777;
 inline constexpr int kDefaultIbPort = 1;
 inline constexpr int kDefaultGidIdx = 3;
+inline constexpr int kDefaultNumQps = 1;
+inline constexpr int kMaxQps = rdma::kMaxQps;
 inline constexpr const char *kDefaultDevName = "mlx5_0";
 
 /* 进度回调函数类型 */
@@ -81,6 +83,8 @@ struct ScpConfig {
   uint32_t port = kDefaultPort;
   int ib_port = kDefaultIbPort;
   int gid_idx = kDefaultGidIdx;
+  int num_qps = kDefaultNumQps;
+  bool num_qps_explicit = false;
   bool recursive = false;
   bool verbose = false;
   bool is_server = false;
@@ -96,7 +100,7 @@ struct ScpStats {
   uint32_t total_symlinks = 0;
 };
 
-/* 持久 RDMA 会话上下文 (RAII 管理 8-slot 4KB 对齐缓冲区、MR 与传输资源) */
+/* 持久 RDMA 会话上下文 (RAII 管理多 QP、动态多缓冲槽位、MR 与传输资源) */
 class ScpSession {
 public:
   ScpSession() = default;
@@ -106,6 +110,7 @@ public:
   ScpSession &operator=(const ScpSession &) = delete;
 
   int init(const ScpConfig &cfg);
+  int allocate_buffers(int target_slots);
   void destroy();
 
   ScpConfig config;
@@ -116,17 +121,17 @@ public:
   ScpStats stats;
 
   bool session_established = false;
+  int num_slots = kDefaultBufferSlots;
   void *session_buf = nullptr;
   struct ibv_mr *session_mr = nullptr;
   rdma::Sge session_sge{};
 
-  std::array<char *, kMultiBufferSlots> slot_buf{};
-  std::array<struct ibv_mr *, kMultiBufferSlots> slot_mr{};
-  std::array<bool, kMultiBufferSlots> slot_free{};
+  std::array<char *, kMaxBufferSlots> slot_buf{};
+  std::array<struct ibv_mr *, kMaxBufferSlots> slot_mr{};
+  std::array<bool, kMaxBufferSlots> slot_free{};
   int current_slot = 0;
   int pending_acks = 0;
   bool dual_buffer_enabled = true;
-  int local_credits = 0;
 
 private:
   bool initialized_ = false;
@@ -140,6 +145,7 @@ public:
   int run(const std::string &local_path, const std::string &remote_path);
 
 private:
+  int ensure_session_established();
   int send_file(const std::string &local_path, const std::string &remote_path);
   int send_directory(const std::string &local_path,
                      const std::string &remote_path);
@@ -149,7 +155,7 @@ private:
   int send_sync(rdma::WorkRequest &wr);
   int prepare_transfer_resources(rdma::WorkRequest &wr);
 
-  void handle_ack_recv(uint64_t wr_id);
+  int handle_ack_recv(uint64_t wr_id);
   int harvest_completions(bool blocking);
   int wait_for_rdma_write_completion();
   int wait_for_slot(int slot_id);

@@ -19,8 +19,8 @@ inline constexpr size_t kMaxPathLen = 4096;
 /* O_DIRECT 自适应阈值 (< 64KB 走 Page Cache，避免大量小文件刷盘开销) */
 inline constexpr uint64_t kDirectIoThreshold = 64ULL * 1024ULL;
 
-/* 单次传输的最大数据块大小：8MB x 8 slots = 64MB */
-inline constexpr size_t kChunkSize = 8ULL * 1024ULL * 1024ULL;
+/* 单次传输的最大数据块大小：4MB */
+inline constexpr size_t kChunkSize = 4ULL * 1024ULL * 1024ULL;
 
 /* slot 内数据区的 4KB 对齐偏移，使发送端和接收端都能零拷贝 O_DIRECT DMA */
 inline constexpr size_t kDataOffset = 4096;
@@ -28,10 +28,9 @@ inline constexpr size_t kDataOffset = 4096;
 /* 合并缓冲区大小 (4KB 的整数倍) */
 inline constexpr size_t kCombinedChunkSize = kChunkSize + kDataOffset;
 
-/* 多缓冲槽位数与总会话缓冲大小 */
-inline constexpr int kMultiBufferSlots = 8;
-inline constexpr size_t kMultiBufferTotalSize =
-    kCombinedChunkSize * static_cast<size_t>(kMultiBufferSlots);
+/* 多缓冲槽位数范围：默认 8 slots (32MB)，随 QP 数量扩展至最多 32 slots (128MB) */
+inline constexpr int kDefaultBufferSlots = 8;
+inline constexpr int kMaxBufferSlots = 32;
 
 /* 协议魔数与版本号 */
 inline constexpr uint32_t kProtocolMagic = 0x53435052u; /* "SCPR" */

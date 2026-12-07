@@ -1,5 +1,5 @@
 /*
- * scp_rdma_sender.cpp - SCP over RDMA 发送端实现 (C++17 / 8-slot O_DIRECT 流水线)
+ * scp_rdma_sender.cpp - SCP over RDMA 发送端实现 (C++17 / Multi-QP / 8~32 slot O_DIRECT 流水线)
  */
 
 #ifndef _GNU_SOURCE
@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -79,9 +80,9 @@ int ScpSession::init(const ScpConfig &cfg) {
   stats = ScpStats{};
   state = State::Idle;
   session_established = false;
+  num_slots = kDefaultBufferSlots;
   current_slot = 0;
   pending_acks = 0;
-  local_credits = 0;
   dual_buffer_enabled = true;
 
   rdma_config = rdma::Config{};
@@ -90,6 +91,8 @@ int ScpSession::init(const ScpConfig &cfg) {
   rdma_config.tcp_port = cfg.port;
   rdma_config.ib_port = cfg.ib_port;
   rdma_config.gid_idx = cfg.gid_idx;
+  rdma_config.num_qps = std::clamp(cfg.num_qps, 1, kMaxQps);
+  rdma_config.num_qps_explicit = cfg.num_qps_explicit;
   rdma_config.sync_mode = rdma::SyncMode::Cdc;
   rdma_config.use_rdma_cm = false;
 
@@ -102,35 +105,50 @@ int ScpSession::init(const ScpConfig &cfg) {
   if (rdma::cq_create_async(res, rdma::kCqMaxSize)) {
     return -1;
   }
-  if (rdma::qp_create(res, rdma::kQpMaxSendWr, rdma::kQpMaxRecvWr,
-                      rdma::kQpMaxSendSge, rdma::kQpMaxRecvSge)) {
-    return -1;
-  }
-
-  /* 显式 4KB 页对齐分配 8-slot 流水线会话缓冲区 */
-  void *aligned_buf = nullptr;
-  if (::posix_memalign(&aligned_buf, 4096, kMultiBufferTotalSize) != 0 ||
-      !aligned_buf) {
-    std::fprintf(stderr, "Failed to allocate aligned session buffer\n");
-    return -1;
-  }
-  session_buf = aligned_buf;
-  std::memset(session_buf, 0, kMultiBufferTotalSize);
-
-  session_sge = rdma::Sge{};
-  session_sge.buf = session_buf;
-  session_sge.buf_len = kMultiBufferTotalSize;
-
-  for (int i = 0; i < kMultiBufferSlots; ++i) {
-    slot_buf[static_cast<size_t>(i)] =
-        static_cast<char *>(session_buf) +
-        static_cast<size_t>(i) * kCombinedChunkSize;
-    slot_free[static_cast<size_t>(i)] = true;
-    slot_mr[static_cast<size_t>(i)] = nullptr;
-  }
 
   state = State::Ready;
   initialized_ = true;
+  return 0;
+}
+
+int ScpSession::allocate_buffers(int target_slots) {
+  int clamped = std::clamp(target_slots, kDefaultBufferSlots, kMaxBufferSlots);
+  size_t total_bytes = static_cast<size_t>(clamped) * kCombinedChunkSize;
+
+  if (session_mr) {
+    ibv_dereg_mr(session_mr);
+    session_mr = nullptr;
+    session_sge.mr = nullptr;
+  }
+  if (session_buf) {
+    std::free(session_buf);
+    session_buf = nullptr;
+  }
+
+  void *aligned_buf = nullptr;
+  if (::posix_memalign(&aligned_buf, 4096, total_bytes) != 0 || !aligned_buf) {
+    std::fprintf(stderr, "Failed to allocate aligned session buffer (%zu bytes)\n",
+                 total_bytes);
+    return -1;
+  }
+  std::memset(aligned_buf, 0, total_bytes);
+
+  session_buf = aligned_buf;
+  num_slots = clamped;
+
+  session_sge = rdma::Sge{};
+  session_sge.buf = session_buf;
+  session_sge.buf_len = total_bytes;
+
+  slot_buf.fill(nullptr);
+  slot_mr.fill(nullptr);
+  slot_free.fill(true);
+
+  for (int i = 0; i < num_slots; ++i) {
+    slot_buf[static_cast<size_t>(i)] =
+        static_cast<char *>(session_buf) +
+        static_cast<size_t>(i) * kCombinedChunkSize;
+  }
   return 0;
 }
 
@@ -144,7 +162,7 @@ void ScpSession::destroy() {
   std::fprintf(stderr, "[DESTROY DEBUG] Starting cleanup...\n");
 #endif
 
-  for (int i = 0; i < kMultiBufferSlots; ++i) {
+  for (int i = 0; i < kMaxBufferSlots; ++i) {
     auto idx = static_cast<size_t>(i);
     if (slot_mr[idx] && slot_mr[idx] != session_mr) {
 #ifdef SCP_DEBUG
@@ -185,15 +203,32 @@ void ScpSession::destroy() {
 #endif
 }
 
-void ScpSender::handle_ack_recv(uint64_t wr_id) {
-  rdma::CdcMessage *cdc = ctx_.res.consume_cdc_buf();
-  int slot_id = cdc ? static_cast<int>(cdc->slot_id) : static_cast<int>(wr_id);
+int ScpSender::handle_ack_recv(uint64_t wr_id) {
+  int recv_buf_id = static_cast<int>(wr_id);
+  rdma::CdcMessage *rx_ptr = ctx_.res.cdc_recv_buf_ptr(recv_buf_id);
+  if (!rx_ptr) {
+    std::fprintf(stderr, "ACK received with invalid wr_id=%llu\n",
+                 static_cast<unsigned long long>(wr_id));
+    return -1;
+  }
 
-  if (slot_id >= 0 && slot_id < kMultiBufferSlots) {
+  rdma::CdcMessage ack = *rx_ptr;
+  int qp_idx = ctx_.res.qp_index_from_wr_id(wr_id);
+  struct ibv_qp *target_qp = ctx_.res.qp(qp_idx);
+  if (!target_qp ||
+      rdma::post_receive_cdc_ex(rx_ptr, target_qp, ctx_.res.cdc_mr, wr_id)) {
+    std::fprintf(stderr, "Failed to repost ACK recv buffer (wr_id=%llu)\n",
+                 static_cast<unsigned long long>(wr_id));
+    return -1;
+  }
+
+  int slot_id = static_cast<int>(ack.slot_id);
+  if (slot_id >= 0 && slot_id < ctx_.num_slots) {
     auto idx = static_cast<size_t>(slot_id);
 #ifdef SCP_DEBUG
-    std::fprintf(stderr, "[SENDER DEBUG] ACK received slot=%d pending_before=%d\n",
-                 slot_id, ctx_.pending_acks);
+    std::fprintf(stderr,
+                 "[SENDER DEBUG] ACK received slot=%d qp=%d pending_before=%d\n",
+                 slot_id, qp_idx, ctx_.pending_acks);
 #endif
     if (!ctx_.slot_free[idx]) {
       ctx_.slot_free[idx] = true;
@@ -207,15 +242,16 @@ void ScpSender::handle_ack_recv(uint64_t wr_id) {
     std::fprintf(stderr, "[SENDER DEBUG] slot=%d freed pending_after=%d\n",
                  slot_id, ctx_.pending_acks);
 #endif
-  } else {
-    std::fprintf(stderr,
-                 "[SENDER DEBUG] ACK with invalid slot_id=%d (wr_id=%llu)\n",
-                 slot_id, static_cast<unsigned long long>(wr_id));
+    return 0;
   }
+
+  std::fprintf(stderr, "ACK with invalid slot_id=%d (wr_id=%llu)\n", slot_id,
+               static_cast<unsigned long long>(wr_id));
+  return -1;
 }
 
 int ScpSender::harvest_completions(bool blocking) {
-  std::array<struct ibv_wc, 32> wc{};
+  std::array<struct ibv_wc, 64> wc{};
   int timeout_ms = blocking ? 100 : 0;
 
   int ne = rdma::async_wait_completion(ctx_.res, wc.data(),
@@ -229,22 +265,23 @@ int ScpSender::harvest_completions(bool blocking) {
   int errors = 0;
 
   for (int i = 0; i < ne; ++i) {
-    if (wc[static_cast<size_t>(i)].status != IBV_WC_SUCCESS) {
+    const auto &cqe = wc[static_cast<size_t>(i)];
+    if (cqe.status != IBV_WC_SUCCESS) {
       std::fprintf(stderr,
                    "async-pipeline: WC error status=0x%x, opcode=%d, wr_id=%llu\n",
-                   wc[static_cast<size_t>(i)].status,
-                   wc[static_cast<size_t>(i)].opcode,
-                   static_cast<unsigned long long>(
-                       wc[static_cast<size_t>(i)].wr_id));
+                   cqe.status, cqe.opcode,
+                   static_cast<unsigned long long>(cqe.wr_id));
       errors++;
       continue;
     }
 
-    switch (wc[static_cast<size_t>(i)].opcode) {
+    switch (cqe.opcode) {
     case IBV_WC_RDMA_WRITE:
       break;
     case IBV_WC_RECV:
-      handle_ack_recv(wc[static_cast<size_t>(i)].wr_id);
+      if (handle_ack_recv(cqe.wr_id) < 0) {
+        return -1;
+      }
       harvested++;
       break;
     case IBV_WC_SEND:
@@ -263,7 +300,7 @@ int ScpSender::harvest_completions(bool blocking) {
 }
 
 int ScpSender::wait_for_rdma_write_completion() {
-  std::array<struct ibv_wc, 16> wc{};
+  std::array<struct ibv_wc, 32> wc{};
 
   while (true) {
     int ne = rdma::async_wait_completion(ctx_.res, wc.data(),
@@ -292,7 +329,9 @@ int ScpSender::wait_for_rdma_write_completion() {
         write_done = true;
         break;
       case IBV_WC_RECV:
-        handle_ack_recv(cqe.wr_id);
+        if (handle_ack_recv(cqe.wr_id) < 0) {
+          return -1;
+        }
         break;
       case IBV_WC_SEND:
         break;
@@ -318,10 +357,10 @@ int ScpSender::wait_for_slot(int slot_id) {
 
 int ScpSender::acquire_free_slot() {
   while (true) {
-    for (int k = 0; k < kMultiBufferSlots; ++k) {
-      int candidate = (ctx_.current_slot + k) % kMultiBufferSlots;
+    for (int k = 0; k < ctx_.num_slots; ++k) {
+      int candidate = (ctx_.current_slot + k) % ctx_.num_slots;
       if (ctx_.slot_free[static_cast<size_t>(candidate)]) {
-        ctx_.current_slot = (candidate + 1) % kMultiBufferSlots;
+        ctx_.current_slot = (candidate + 1) % ctx_.num_slots;
         return candidate;
       }
     }
@@ -340,22 +379,53 @@ int ScpSender::drain_pending_acks() {
   return 0;
 }
 
+int ScpSender::prepare_transfer_resources(rdma::WorkRequest &wr) {
+  wr.wr_len = 0;
+  if (rdma::sock_established(ctx_.res, wr, ctx_.rdma_config)) {
+    return -1;
+  }
+
+  int target_slots = std::min(kMaxBufferSlots,
+                              std::max(kDefaultBufferSlots,
+                                       ctx_.res.num_qps * 2));
+  if (ctx_.allocate_buffers(target_slots) != 0) {
+    return -1;
+  }
+
+  int slots_per_qp = (target_slots + ctx_.res.num_qps - 1) / ctx_.res.num_qps;
+  ctx_.res.cdc_recv_slots_per_qp =
+      std::max(rdma::kMinCdcRecvSlotsPerQp, slots_per_qp * 2);
+
+  wr.sges = &ctx_.session_sge;
+  wr.sge_count = 1;
+  wr.wr_len = ctx_.session_sge.buf_len;
+
+  if (rdma::trans_init(ctx_.res, wr, ctx_.rdma_config)) {
+    return -1;
+  }
+  return 0;
+}
+
+int ScpSender::ensure_session_established() {
+  if (ctx_.session_established) {
+    return 0;
+  }
+  rdma::WorkRequest wr_init{};
+  if (prepare_transfer_resources(wr_init)) {
+    return -1;
+  }
+  ctx_.session_mr = ctx_.session_sge.mr;
+  ctx_.session_established = true;
+  return 0;
+}
+
 int ScpSender::send_sync(rdma::WorkRequest &wr) {
   if (wait_for_slot(0) < 0) {
     return -1;
   }
 
-  rdma::CdcMessage *ack_buf = ctx_.res.acquire_cdc_post_buf();
-  if (!ack_buf ||
-      rdma::post_receive_cdc_ex(ack_buf, ctx_.res.qp, ctx_.res.cdc_mr, 0)) {
-    std::fprintf(stderr, "Failed to post ACK receive\n");
-    return -1;
-  }
-#ifdef SCP_DEBUG
-  std::fprintf(stderr, "[SENDER DEBUG] sync: post_recv_ack slot=0\n");
-#endif
-
-  if (rdma::trans_post(ctx_.res, wr)) {
+  constexpr int kCtrlQp = 0;
+  if (rdma::trans_post(ctx_.res, wr, kCtrlQp)) {
     std::fprintf(stderr, "Failed to post RDMA WR\n");
     return -1;
   }
@@ -367,17 +437,16 @@ int ScpSender::send_sync(rdma::WorkRequest &wr) {
 
   ctx_.slot_free[0] = false;
   ctx_.pending_acks++;
-  rdma::CdcMessage *cdc = ctx_.res.cdc_send_buf;
+  rdma::CdcMessage *cdc = ctx_.res.cdc_send_buf_ptr(kCtrlQp);
   std::memset(cdc, 0, sizeof(*cdc));
   cdc->slot_id = 0;
   cdc->signal_type = 0; /* DATA_READY */
   cdc->client_is_write = 1;
 
 #ifdef SCP_DEBUG
-  std::fprintf(stderr, "[SENDER DEBUG] send sync DATA_READY slot=0\n");
+  std::fprintf(stderr, "[SENDER DEBUG] send sync DATA_READY slot=0 qp=0\n");
 #endif
-  if (rdma::post_send_cdc(ctx_.res.cdc_send_buf, ctx_.res.qp,
-                          ctx_.res.cdc_mr)) {
+  if (rdma::post_send_cdc(cdc, ctx_.res.qp(kCtrlQp), ctx_.res.cdc_mr)) {
     std::fprintf(stderr, "Failed to post CDC sync\n");
     ctx_.slot_free[0] = true;
     ctx_.pending_acks--;
@@ -393,21 +462,13 @@ int ScpSender::send_sync(rdma::WorkRequest &wr) {
   return 0;
 }
 
-int ScpSender::prepare_transfer_resources(rdma::WorkRequest &wr) {
-  wr.wr_len = kMultiBufferTotalSize;
-
-  if (rdma::sock_established(ctx_.res, wr, ctx_.rdma_config)) {
-    return -1;
-  }
-  if (rdma::trans_init(ctx_.res, wr, ctx_.rdma_config)) {
-    return -1;
-  }
-  return 0;
-}
-
 int ScpSender::send_symlink(const std::string &local_path,
                             const std::string &remote_path,
                             const struct stat &st) {
+  if (ensure_session_established() != 0) {
+    return -1;
+  }
+
   char link_target[kMaxPathLen];
   ssize_t len =
       ::readlink(local_path.c_str(), link_target, sizeof(link_target) - 1);
@@ -433,14 +494,6 @@ int ScpSender::send_symlink(const std::string &local_path,
   wr_meta.sges = &ctx_.session_sge;
   wr_meta.sge_count = 1;
   wr_meta.wr_len = sizeof(FileMeta);
-
-  if (!ctx_.session_established) {
-    if (prepare_transfer_resources(wr_meta)) {
-      return -1;
-    }
-    ctx_.session_mr = ctx_.session_sge.mr;
-    ctx_.session_established = true;
-  }
 
   ctx_.session_sge.buf = ctx_.session_buf;
   ctx_.session_sge.buf_len = sizeof(FileMeta);
@@ -506,6 +559,10 @@ int ScpSender::send_file(const std::string &local_path,
     }
   }
 
+  if (ensure_session_established() != 0) {
+    return -1;
+  }
+
   auto *meta = static_cast<FileMeta *>(ctx_.session_buf);
   std::memset(meta, 0, sizeof(FileMeta));
   init_packet_header(&meta->header, CmdType::FileMeta,
@@ -524,14 +581,6 @@ int ScpSender::send_file(const std::string &local_path,
   wr_meta.sge_count = 1;
   wr_meta.wr_len = sizeof(FileMeta);
 
-  if (!ctx_.session_established) {
-    if (prepare_transfer_resources(wr_meta)) {
-      return -1;
-    }
-    ctx_.session_mr = ctx_.session_sge.mr;
-    ctx_.session_established = true;
-  }
-
   ctx_.session_sge.buf = ctx_.session_buf;
   ctx_.session_sge.buf_len = sizeof(FileMeta);
   if (send_sync(wr_meta)) {
@@ -549,10 +598,11 @@ int ScpSender::send_file(const std::string &local_path,
   for (uint32_t i = 0; i < total_chunks; ++i) {
     int slot = acquire_free_slot();
     if (slot < 0) {
-      std::fprintf(stderr, "dual-buffer: acquire_free_slot failed\n");
+      std::fprintf(stderr, "multi-qp: acquire_free_slot failed\n");
       return -1;
     }
 
+    int qp_idx = slot % ctx_.res.num_qps;
     char *slot_base = ctx_.slot_buf[static_cast<size_t>(slot)];
     char *data_ptr = slot_base + kDataOffset;
 
@@ -582,19 +632,6 @@ int ScpSender::send_file(const std::string &local_path,
     data_header->chunk_size = static_cast<uint32_t>(n);
     data_header->offset = offset;
 
-#ifdef SCP_DEBUG
-    std::fprintf(stderr, "[SENDER DEBUG] post_recv_ack slot=%d\n", slot);
-#endif
-    rdma::CdcMessage *ack_buf = ctx_.res.acquire_cdc_post_buf();
-    if (!ack_buf ||
-        rdma::post_receive_cdc_ex(ack_buf, ctx_.res.qp, ctx_.res.cdc_mr,
-                                  static_cast<uint64_t>(slot))) {
-      std::fprintf(stderr,
-                   "dual-buffer: failed to post ACK receive for slot %d\n",
-                   slot);
-      return -1;
-    }
-
     rdma::Sge data_sge{};
     data_sge.buf = slot_base;
     data_sge.buf_len = kDataOffset + static_cast<size_t>(n);
@@ -610,33 +647,36 @@ int ScpSender::send_file(const std::string &local_path,
     wr_data.wr_len = kDataOffset + static_cast<size_t>(n);
     wr_data.remote_offset = remote_slot_offset;
 
-    if (rdma::trans_post(ctx_.res, wr_data)) {
-      std::fprintf(stderr, "dual-buffer: failed to post RDMA WR slot %d\n",
-                   slot);
+    /* RDMA Write 与对应的 CDC DATA_READY 必须在同一 QP 上提交以保持严格硬件保序 */
+    if (rdma::trans_post(ctx_.res, wr_data, qp_idx)) {
+      std::fprintf(stderr,
+                   "multi-qp: failed to post RDMA WR slot %d on qp %d\n",
+                   slot, qp_idx);
       return -1;
     }
 
 #ifdef SCP_DEBUG
     std::fprintf(
         stderr,
-        "[SENDER DEBUG] chunk %u: slot=%d, local=%p, remote_offset=%llu, "
+        "[SENDER DEBUG] chunk %u: slot=%d, qp=%d, local=%p, remote_offset=%llu, "
         "size=%zd\n",
-        i, slot, static_cast<void *>(slot_base),
+        i, slot, qp_idx, static_cast<void *>(slot_base),
         static_cast<unsigned long long>(remote_slot_offset), n);
 #endif
 
-    rdma::CdcMessage *cdc = ctx_.res.cdc_send_buf;
+    rdma::CdcMessage *cdc = ctx_.res.cdc_send_buf_ptr(qp_idx);
     std::memset(cdc, 0, sizeof(*cdc));
     cdc->slot_id = static_cast<uint8_t>(slot);
     cdc->signal_type = 0; /* DATA_READY */
     cdc->client_is_write = 1;
 
 #ifdef SCP_DEBUG
-    std::fprintf(stderr, "[SENDER DEBUG] send DATA_READY slot=%d\n", slot);
+    std::fprintf(stderr, "[SENDER DEBUG] send DATA_READY slot=%d qp=%d\n", slot,
+                 qp_idx);
 #endif
-    if (rdma::post_send_cdc(ctx_.res.cdc_send_buf, ctx_.res.qp,
-                            ctx_.res.cdc_mr)) {
-      std::fprintf(stderr, "dual-buffer: failed to post CDC slot %d\n", slot);
+    if (rdma::post_send_cdc(cdc, ctx_.res.qp(qp_idx), ctx_.res.cdc_mr)) {
+      std::fprintf(stderr, "multi-qp: failed to post CDC slot %d on qp %d\n",
+                   slot, qp_idx);
       return -1;
     }
 
@@ -650,13 +690,13 @@ int ScpSender::send_file(const std::string &local_path,
     }
 
     if (harvest_completions(false) < 0) {
-      std::fprintf(stderr, "dual-buffer: harvest_completions failed\n");
+      std::fprintf(stderr, "multi-qp: harvest_completions failed\n");
       return -1;
     }
   }
 
   if (drain_pending_acks() < 0) {
-    std::fprintf(stderr, "dual-buffer: drain_pending_acks failed\n");
+    std::fprintf(stderr, "multi-qp: drain_pending_acks failed\n");
     return -1;
   }
 
@@ -679,6 +719,10 @@ int ScpSender::send_directory(const std::string &local_path,
     return -1;
   }
 
+  if (ensure_session_established() != 0) {
+    return -1;
+  }
+
   auto *heap_dir = static_cast<DirInfo *>(ctx_.session_buf);
   std::memset(heap_dir, 0, sizeof(DirInfo));
   init_packet_header(&heap_dir->header, CmdType::DirEnter,
@@ -691,14 +735,6 @@ int ScpSender::send_directory(const std::string &local_path,
   wr_dir.sges = &ctx_.session_sge;
   wr_dir.sge_count = 1;
   wr_dir.wr_len = sizeof(DirInfo);
-
-  if (!ctx_.session_established) {
-    if (prepare_transfer_resources(wr_dir)) {
-      return -1;
-    }
-    ctx_.session_mr = ctx_.session_sge.mr;
-    ctx_.session_established = true;
-  }
 
   ctx_.session_sge.buf = ctx_.session_buf;
   ctx_.session_sge.buf_len = sizeof(DirInfo);
@@ -786,20 +822,20 @@ int ScpSender::run(const std::string &local_path,
     return ret;
   }
 
-  auto *heap_end = static_cast<TransferEnd *>(ctx_.session_buf);
-  std::memset(heap_end, 0, sizeof(TransferEnd));
-  init_packet_header(&heap_end->header, CmdType::TransferEnd,
-                     sizeof(TransferEnd) - sizeof(PacketHeader));
-
-  ctx_.session_sge.buf = ctx_.session_buf;
-  ctx_.session_sge.buf_len = sizeof(TransferEnd);
-  rdma::WorkRequest wr_end{};
-  wr_end.op_type = rdma::OpType::Write;
-  wr_end.sges = &ctx_.session_sge;
-  wr_end.sge_count = 1;
-  wr_end.wr_len = sizeof(TransferEnd);
-
   if (ctx_.session_established) {
+    auto *heap_end = static_cast<TransferEnd *>(ctx_.session_buf);
+    std::memset(heap_end, 0, sizeof(TransferEnd));
+    init_packet_header(&heap_end->header, CmdType::TransferEnd,
+                       sizeof(TransferEnd) - sizeof(PacketHeader));
+
+    ctx_.session_sge.buf = ctx_.session_buf;
+    ctx_.session_sge.buf_len = sizeof(TransferEnd);
+    rdma::WorkRequest wr_end{};
+    wr_end.op_type = rdma::OpType::Write;
+    wr_end.sges = &ctx_.session_sge;
+    wr_end.sge_count = 1;
+    wr_end.wr_len = sizeof(TransferEnd);
+
     if (send_sync(wr_end)) {
       return -1;
     }
